@@ -5,3 +5,4 @@ graphs/preprocessing/
 AMIGOS/
 *.keras
 .venv/
+exp.py
