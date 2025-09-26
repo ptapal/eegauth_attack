@@ -5,7 +5,6 @@ graphs/preprocessing/
 AMIGOS/
 *.keras
 .venv/
-exp.py
 neurosky_polar_data/
 data/KEmoCon/
 BED/
