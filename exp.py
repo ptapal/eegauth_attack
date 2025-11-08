@@ -21,8 +21,8 @@ from hybrid import build_cnn_lstm_model
 
 print("import complete")
 
-folder = 'results'
-dataset_name = 'DREAMER'
+folder = 'results/preproc-BED'
+dataset_name = 'BED'
 os.makedirs(folder, exist_ok=True)
 
 SEED = 42
@@ -33,15 +33,15 @@ tf.random.set_seed(SEED)
 os.environ['TF_DETERMINISTIC_OPS'] = '1'
 print("seeds set")
 
-fss = [324, 775]
+fss = [250]
+tasks = ['SSVEPC']
 models = ['LSTM', 'CNN-LSTM', 'CNN']
-times = ['Raw_df', 'Raw_198', 'Preproc_df', 'Preproc_198']
+times = ['Preproc_df', 'Preproc_198']
 results = []
 
-def load_preprocessed_data(fs, max_time, subjects=8, window_size=3000, overlap=0.75):
+def load_preprocessed_data(fs, max_time, task_type, subjects=8, window_size=3000, overlap=0.75):  
     X, y = [], []
-    base_path = "data/DREAMER"
-    trial_files = [f"STIMULI_trial_{str(i).zfill(2)}.csv" for i in range(1, 2)] 
+    base_path = "data/BED"  
 
     for subj in range(1, subjects + 1):
         subject_path = os.path.join(base_path, f"S{subj}")
@@ -49,43 +49,51 @@ def load_preprocessed_data(fs, max_time, subjects=8, window_size=3000, overlap=0
             print(f"Skipping missing subject: S{subj}")
             continue
 
-        for trial_file in trial_files:
-            file_path = os.path.join(subject_path, trial_file)
-            if not os.path.exists(file_path):
+        sessions = sorted([s for s in os.listdir(subject_path) if os.path.isdir(os.path.join(subject_path, s))])
+        if not sessions:
+            continue
+        session = sessions[0]  # only first session
+        session_path = os.path.join(subject_path, session, "tasks")
+
+        task_file = os.path.join(session_path, f"{task_type}.csv")
+        if not os.path.exists(task_file):
+            continue
+
+        try:
+            df = pd.read_csv(task_file)
+
+            if "timestamp" not in df.columns:
+                print(f"No timestamp column in {task_file}, skipping")
                 continue
 
-            try:
-                df = pd.read_csv(file_path)
-                if 'Time_sec' not in df.columns:
-                    continue
+            if max_time is not None:
+                df = df[df["timestamp"] <= max_time]
 
-                if max_time is not None: 
-                    df = df[df['Time_sec'] <= max_time]    
-                eeg = df.drop('Time_sec', axis=1).values
-                eeg = eeg - np.mean(eeg, axis=0)  
+            eeg = df.drop(['timestamp'], axis=1, errors='ignore').values
+            eeg = eeg - np.mean(eeg, axis=0)  
 
-                step = int(window_size * (1 - overlap))
-                for i in range(0, len(eeg) - window_size, step):
-                    window = eeg[i:i + window_size, :]
+            step = int(window_size * (1 - overlap))
+            for i in range(0, len(eeg) - window_size, step):
+                window = eeg[i:i + window_size, :]
 
-                    filtered_window = np.zeros_like(window)
-                    for ch in range(window.shape[1]):
-                        ch_data = window[:, ch]
-                        ch_data = apply_notch_filter(ch_data, notch_freq=50, fs=fs)
-                        ch_data = bandpass_filter(ch_data, lowcut=1, highcut=40, fs=fs)
-                        filtered_window[:, ch] = ch_data
+                filtered_window = np.zeros_like(window)
+                for ch in range(window.shape[1]):
+                    ch_data = window[:, ch]
+                    ch_data = apply_notch_filter(ch_data, notch_freq=50, fs=fs)
+                    ch_data = bandpass_filter(ch_data, lowcut=1, highcut=40, fs=fs)
+                    filtered_window[:, ch] = ch_data
 
-                    X.append(filtered_window)
+                X.append(filtered_window)
+                y.append(subj)
+
+                if np.random.rand() > 0.5:
+                    noise = np.random.normal(0, 0.02, filtered_window.shape)
+                    X.append(filtered_window + noise)
                     y.append(subj)
 
-                    if np.random.rand() > 0.5:
-                        noise = np.random.normal(0, 0.02, filtered_window.shape)
-                        X.append(filtered_window + noise)
-                        y.append(subj)
-
-            except Exception as e:
-                print(f"Error processing S{subj}/{trial_file}: {str(e)}")
-                continue
+        except Exception as e:
+            print(f"Error processing S{subj}/{task_file}: {str(e)}")
+            continue
 
     return np.array(X), np.array(y)
 
@@ -130,19 +138,23 @@ def load_raw_data(max_time, subjects=8, window_size=3000, overlap=0.75):
                 
     return np.array(X), np.array(y)
 
-def load_data(fs, time):
+def load_data(task_type, fs, time):
+    '''
     if time == 'Raw_df':
         return load_raw_data(max_time=None)
-    elif time == 'Preproc_df':
-        return load_preprocessed_data(fs, max_time=None)
+    '''
+    if time == 'Preproc_df':
+        return load_preprocessed_data(fs, None, task_type)
+        '''
     elif time == 'Raw_198':
         return load_raw_data(max_time=198)
+        '''
     elif time == 'Preproc_198':
-        return load_preprocessed_data(fs, max_time=198)
+        return load_preprocessed_data(fs, 198, task_type)
 
 def compute_model(fs, time, model_name, n_splits=5):
 
-    X, y = load_data(fs, time)
+    X, y = load_data(task_type, fs, time)
     le = LabelEncoder()
     y = le.fit_transform(y)
 
@@ -228,11 +240,12 @@ def compute_model(fs, time, model_name, n_splits=5):
 
     return mean_acc, std_acc
 
-for fs in fss: 
-    for model in models:
-        for time in times:
-            mean_acc, std_acc = compute_model(fs, time, model)
-            results.append([fs, time, model, mean_acc, std_acc])
+for task_type in tasks:
+    for fs in fss:
+        for model in models:
+            for time in times:
+                mean_acc, std_acc = compute_model(fs, time, model)
+                results.append([fs, time, model, mean_acc, std_acc])
 
-results = pd.DataFrame(results, columns=["f_s", "Time", "Model", "Mean Accuracy", "Std Accuracy"])
-results.to_csv(f"{folder}/{dataset_name}.csv", index=False)
+    results = pd.DataFrame(results, columns=["f_s", "Time", "Model", "Mean Accuracy", "Std Accuracy"])
+    results.to_csv(f"{folder}/preproc-fs-{task_type}.csv", index=False)
