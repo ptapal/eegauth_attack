@@ -1,251 +1,227 @@
-from operator import le
-import numpy as np
 import os
-import random, tensorflow as tf
+import random
+import numpy as np
 import pandas as pd
-import seaborn as sns
+import tensorflow as tf
 from sklearn.preprocessing import LabelEncoder, StandardScaler
-from sklearn.model_selection import train_test_split
-from tensorflow.keras.models import Sequential
-from tensorflow.keras.layers import Bidirectional, LSTM, Dense, Dropout, SpatialDropout1D, BatchNormalization
-from tensorflow.keras.layers import Conv1D, MaxPooling1D, GlobalAveragePooling1D, InputLayer, Flatten, TimeDistributed
-from tensorflow.keras.optimizers import Adam
-from tensorflow.keras.layers import LeakyReLU
-from tensorflow.keras.callbacks import ReduceLROnPlateau, EarlyStopping
-from sklearn.utils.class_weight import compute_class_weight
-from filters import bandpass_filter, apply_notch_filter
-from sklearn.metrics import classification_report, confusion_matrix
 from sklearn.model_selection import StratifiedShuffleSplit
-import matplotlib.pyplot as plt
+from sklearn.utils.class_weight import compute_class_weight
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import (
+    Conv1D, LSTM, Dense, Dropout, BatchNormalization, SpatialDropout1D,
+    Flatten, Bidirectional, LeakyReLU
+)
+from tensorflow.keras.optimizers import Adam
+from tensorflow.keras.callbacks import ReduceLROnPlateau, EarlyStopping
+from filters import apply_notch_filter, bandpass_filter
 from hybrid import build_cnn_lstm_model
+from scipy.signal import resample_poly
 
-print("import complete")
-
-folder = 'results/preproc-BED'
-dataset_name = 'BED'
-os.makedirs(folder, exist_ok=True)
-
+# ----------------------------
+# Settings — DREAMER
+# ----------------------------
 SEED = 42
 os.environ['PYTHONHASHSEED'] = str(SEED)
 random.seed(SEED)
 np.random.seed(SEED)
 tf.random.set_seed(SEED)
 os.environ['TF_DETERMINISTIC_OPS'] = '1'
-print("seeds set")
+tf.config.experimental.enable_op_determinism()
 
-fss = [250]
-tasks = ['SSVEPC']
-models = ['LSTM', 'CNN-LSTM', 'CNN']
-times = ['Preproc_df', 'Preproc_198']
-results = []
+DATA_ROOT = "data/DREAMER"
+RESULTS_FOLDER = "results/preproc-DREAMER"
+os.makedirs(RESULTS_FOLDER, exist_ok=True)
 
-def load_preprocessed_data(fs, max_time, task_type, subjects=8, window_size=3000, overlap=0.75):  
-    X, y = [], []
-    base_path = "data/BED"  
+TASKS = ["EMOTION"]
+MODELS = ['LSTM', 'CNN-LSTM', 'CNN']
+
+TARGET_FS = 128       # DREAMER fixed sampling rate
+WINDOW_SEC = 3.0
+OVERLAP = 0.75
+MAX_TIME = 198.0
+N_SPLITS = 5
+BATCH_SIZE = 32
+EPOCHS = 40
+
+# ----------------------------
+# Resampling
+# ----------------------------
+def resample_eeg(eeg: np.ndarray, orig_fs: float, target_fs: float) -> np.ndarray:
+    if orig_fs == target_fs:
+        return eeg
+    factor = target_fs / orig_fs
+    up = int(round(factor * 100))
+    down = 100
+    eeg_rs = resample_poly(eeg, up, down, axis=0)
+    return np.nan_to_num(eeg_rs, nan=0.0, posinf=0.0, neginf=0.0)
+
+# ----------------------------
+# Data Loading (DREAMER)
+# ----------------------------
+def load_data(subjects: int = 8, target_fs: float = TARGET_FS,
+              window_sec: float = WINDOW_SEC, overlap: float = OVERLAP,
+              max_time: float = MAX_TIME, augment_prob: float = 0.5,
+              augment_std: float = 0.02):
+
+    X_windows, y_windows = [], []
+    rng = np.random.RandomState(SEED)
+
+    # DREAMER: only STIMULI_trial_01.csv is used (18 trials exist originally)
+    trial_files = [f"STIMULI_trial_{str(i).zfill(2)}.csv" for i in range(1, 2)]
 
     for subj in range(1, subjects + 1):
-        subject_path = os.path.join(base_path, f"S{subj}")
-        if not os.path.exists(subject_path):
-            print(f"Skipping missing subject: S{subj}")
+        subj_path = os.path.join(DATA_ROOT, f"S{subj}")
+        if not os.path.exists(subj_path):
+            print(f"[load] Missing subject S{subj}. Skipping.")
             continue
 
-        sessions = sorted([s for s in os.listdir(subject_path) if os.path.isdir(os.path.join(subject_path, s))])
-        if not sessions:
-            continue
-        session = sessions[0]  # only first session
-        session_path = os.path.join(subject_path, session, "tasks")
-
-        task_file = os.path.join(session_path, f"{task_type}.csv")
-        if not os.path.exists(task_file):
-            continue
-
-        try:
-            df = pd.read_csv(task_file)
-
-            if "timestamp" not in df.columns:
-                print(f"No timestamp column in {task_file}, skipping")
-                continue
-
-            if max_time is not None:
-                df = df[df["timestamp"] <= max_time]
-
-            eeg = df.drop(['timestamp'], axis=1, errors='ignore').values
-            eeg = eeg - np.mean(eeg, axis=0)  
-
-            step = int(window_size * (1 - overlap))
-            for i in range(0, len(eeg) - window_size, step):
-                window = eeg[i:i + window_size, :]
-
-                filtered_window = np.zeros_like(window)
-                for ch in range(window.shape[1]):
-                    ch_data = window[:, ch]
-                    ch_data = apply_notch_filter(ch_data, notch_freq=50, fs=fs)
-                    ch_data = bandpass_filter(ch_data, lowcut=1, highcut=40, fs=fs)
-                    filtered_window[:, ch] = ch_data
-
-                X.append(filtered_window)
-                y.append(subj)
-
-                if np.random.rand() > 0.5:
-                    noise = np.random.normal(0, 0.02, filtered_window.shape)
-                    X.append(filtered_window + noise)
-                    y.append(subj)
-
-        except Exception as e:
-            print(f"Error processing S{subj}/{task_file}: {str(e)}")
-            continue
-
-    return np.array(X), np.array(y)
-
-def load_raw_data(max_time, subjects=8, window_size=3000, overlap=0.75):
-    X, y = [], []
-    base_path = "data/DREAMER"
-    trial_files = [f"STIMULI_trial_{str(i).zfill(2)}.csv" for i in range(1, 2)]  # change to 19 for all sessions
-    
-    for subj in range(1, subjects+1):
-        subject_path = os.path.join(base_path, f"S{subj}")
-        if not os.path.exists(subject_path):
-            print(f"Skipping missing subject: S{subj}")
-            continue
-            
         for trial_file in trial_files:
-            file_path = os.path.join(subject_path, trial_file)
-            if not os.path.exists(file_path):
-                continue 
-                
-            try:
-                df = pd.read_csv(file_path)
-                if 'Time_sec' not in df.columns:
-                    continue
-
-                if max_time is not None: 
-                    df = df[df['Time_sec'] <= max_time]    
-                eeg = df.drop('Time_sec', axis=1).values
-                
-                step = int(window_size * (1 - overlap))
-                for i in range(0, len(eeg) - window_size, step):
-                    window = eeg[i:i+window_size]
-                    X.append(window)
-                    y.append(subj)
-                    
-                    if np.random.rand() > 0.5:
-                        X.append(window + np.random.normal(0, 0.02, window.shape))
-                        y.append(subj)
-                        
-            except Exception as e:
-                print(f"Error processing S{subj}/{trial_file}: {str(e)}")
+            path = os.path.join(subj_path, trial_file)
+            if not os.path.exists(path):
                 continue
-                
-    return np.array(X), np.array(y)
 
-def load_data(task_type, fs, time):
-    '''
-    if time == 'Raw_df':
-        return load_raw_data(max_time=None)
-    '''
-    if time == 'Preproc_df':
-        return load_preprocessed_data(fs, None, task_type)
-        '''
-    elif time == 'Raw_198':
-        return load_raw_data(max_time=198)
-        '''
-    elif time == 'Preproc_198':
-        return load_preprocessed_data(fs, 198, task_type)
+            df = pd.read_csv(path)
+            if "Time_sec" not in df.columns:
+                continue
 
-def compute_model(fs, time, model_name, n_splits=5):
+            df = df[df['Time_sec'] <= max_time].reset_index(drop=True)
+            if df.shape[0] < 2:
+                continue
 
-    X, y = load_data(task_type, fs, time)
+            orig_fs = 128  # DREAMER recorded fs = 128
+            eeg = df.drop(columns=['Time_sec']).values
+            eeg = eeg - np.mean(eeg, axis=0, keepdims=True)
+
+            eeg = resample_eeg(eeg, orig_fs, target_fs)
+
+            # Filtering
+            filtered = np.zeros_like(eeg)
+            for ch in range(eeg.shape[1]):
+                ch_data = apply_notch_filter(eeg[:, ch], notch_freq=50, fs=target_fs)
+                ch_data = bandpass_filter(ch_data, lowcut=1.0, highcut=40.0, fs=target_fs)
+                filtered[:, ch] = ch_data
+            filtered = np.nan_to_num(filtered)
+            filtered = np.clip(filtered, -1e4, 1e4)
+
+            window_samples = int(round(window_sec * target_fs))
+            step = max(int(window_samples * (1 - overlap)), 1)
+
+            for start in range(0, filtered.shape[0] - window_samples + 1, step):
+                win = filtered[start:start + window_samples, :]
+                X_windows.append(win)
+                y_windows.append(subj)
+
+                if rng.rand() < augment_prob:
+                    noise = rng.normal(0, augment_std, size=win.shape)
+                    X_windows.append(win + noise)
+                    y_windows.append(subj)
+
+    if len(X_windows) == 0:
+        return np.empty((0, int(round(window_sec * target_fs)), 0)), np.empty((0,))
+    X = np.stack(X_windows, axis=0)
+    y = np.array(y_windows, dtype=int)
+    return X, y
+
+# ----------------------------
+# Models
+# ----------------------------
+def build_lstm(input_shape, num_classes):
+    return Sequential([
+        Bidirectional(LSTM(128, return_sequences=True, input_shape=input_shape)),
+        Dropout(0.5),
+        BatchNormalization(),
+        Bidirectional(LSTM(64)),
+        Dropout(0.3),
+        Dense(32, activation='relu'),
+        Dense(num_classes, activation='softmax')
+    ])
+
+def build_cnn(input_shape, num_classes):
+    return Sequential([
+        Conv1D(32, kernel_size=5, strides=2, padding='same', input_shape=input_shape),
+        LeakyReLU(alpha=0.1),
+        BatchNormalization(),
+        SpatialDropout1D(0.3),
+        Conv1D(64, kernel_size=3, strides=2, padding='same'),
+        LeakyReLU(alpha=0.1),
+        BatchNormalization(),
+        SpatialDropout1D(0.25),
+        Conv1D(128, kernel_size=3, strides=2, padding='same'),
+        LeakyReLU(alpha=0.1),
+        BatchNormalization(),
+        Flatten(),
+        Dense(32, activation='relu'),
+        Dropout(0.5),
+        Dense(num_classes, activation='softmax')
+    ])
+
+# ----------------------------
+# Training/Evaluation
+# ----------------------------
+def compute_model(X, y, model_name, n_splits=N_SPLITS):
     le = LabelEncoder()
-    y = le.fit_transform(y)
-
-    sss = StratifiedShuffleSplit(n_splits=n_splits, test_size=2*len(le.classes_), random_state=SEED)
+    y_enc = le.fit_transform(y)
+    sss = StratifiedShuffleSplit(n_splits=n_splits, test_size=0.2, random_state=SEED)
     accuracies = []
 
-    for train_index, test_index in sss.split(X, y):
-        X_train, X_test = X[train_index], X[test_index]
-        y_train, y_test = y[train_index], y[test_index]
+    for train_idx, test_idx in sss.split(X, y_enc):
+        X_train, X_test = X[train_idx], X[test_idx]
+        y_train, y_test = y_enc[train_idx], y_enc[test_idx]
 
+        n_time, n_ch = X_train.shape[1], X_train.shape[2]
         scaler = StandardScaler()
-        X_train = scaler.fit_transform(X_train.reshape(-1, X_train.shape[-1])).reshape(X_train.shape)
-        X_test = scaler.transform(X_test.reshape(-1, X_test.shape[-1])).reshape(X_test.shape)
+        X_train = scaler.fit_transform(X_train.reshape(-1, n_ch)).reshape(X_train.shape)
+        X_test = scaler.transform(X_test.reshape(-1, n_ch)).reshape(X_test.shape)
 
-        # choose model
-        if model_name == 'LSTM':
-            model = Sequential([
-                Bidirectional(LSTM(128, return_sequences=True, input_shape=(X_train.shape[1], X_train.shape[2]))),
-                Dropout(0.5),
-                BatchNormalization(),
-                Bidirectional(LSTM(64)),
-                Dropout(0.3),
-                Dense(32, activation='relu'),
-                Dense(len(le.classes_), activation='softmax')
-            ])
-        elif model_name == 'CNN':
-            model = Sequential([
-                Conv1D(32, kernel_size=5, strides=2, padding='same', input_shape=(X_train.shape[1], X_train.shape[2])),
-                LeakyReLU(alpha=0.1),
-                BatchNormalization(),
-                SpatialDropout1D(0.3),
+        num_classes = len(le.classes_)
+        input_shape = (n_time, n_ch)
 
-                Conv1D(64, kernel_size=3, strides=2, padding='same'),
-                LeakyReLU(alpha=0.1),
-                BatchNormalization(),
-                SpatialDropout1D(0.25),
-
-                Conv1D(128, kernel_size=3, strides=2, padding='same'),
-                LeakyReLU(alpha=0.1),
-                BatchNormalization(),
-
-                Flatten(),
-                Dense(32, activation='relu'),
-                Dropout(0.5),
-                Dense(len(le.classes_), activation='softmax')
-            ])
+        if model_name == "LSTM":
+            model = build_lstm(input_shape, num_classes)
+        elif model_name == "CNN":
+            model = build_cnn(input_shape, num_classes)
         else:
-            input_shape = (X_train.shape[1], X_train.shape[2]) 
-            num_classes = len(le.classes_)
             model = build_cnn_lstm_model(input_shape, num_classes)
 
-        class_weights = compute_class_weight(class_weight='balanced', classes=np.unique(y_train), y=y_train)
-        class_weight_dict = dict(enumerate(class_weights))
+        class_weights = compute_class_weight(class_weight='balanced',
+                                             classes=np.unique(y_train),
+                                             y=y_train)
+        cw = dict(enumerate(class_weights))
 
-        optimizer = Adam(learning_rate=0.001)
-        model.compile(optimizer=optimizer,
+        model.compile(optimizer=Adam(0.001),
                       loss='sparse_categorical_crossentropy',
                       metrics=['accuracy'])
 
         callbacks = [
-            EarlyStopping(monitor='val_accuracy', patience=10, restore_best_weights=True),
+            EarlyStopping(monitor='val_accuracy', patience=5, restore_best_weights=True),
             ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=3)
         ]
 
-        model.fit(
-            X_train, y_train,
-            epochs=40,
-            batch_size=32,
-            validation_data=(X_test, y_test),
-            class_weight=class_weight_dict,
-            callbacks=callbacks,
-            verbose=0
-        )
+        model.fit(X_train, y_train,
+                  validation_data=(X_test, y_test),
+                  epochs=EPOCHS,
+                  batch_size=BATCH_SIZE,
+                  class_weight=cw,
+                  callbacks=callbacks,
+                  verbose=0)
 
         y_pred = np.argmax(model.predict(X_test), axis=1)
         acc = np.mean(y_pred == y_test)
         accuracies.append(acc)
 
-    # summarise
-    mean_acc = np.mean(accuracies)
-    std_acc = np.std(accuracies)
-    print(f"{model_name} Accuracy: {mean_acc:.2%} ± {std_acc:.2%}")
+    return np.mean(accuracies), np.std(accuracies)
 
-    return mean_acc, std_acc
 
-for task_type in tasks:
-    for fs in fss:
-        for model in models:
-            for time in times:
-                mean_acc, std_acc = compute_model(fs, time, model)
-                results.append([fs, time, model, mean_acc, std_acc])
+# ----------------------------
+# Main Loop
+# ----------------------------
+results = []
+for task in TASKS:
+    X, y = load_data(subjects=8, target_fs=TARGET_FS)
+    for model_name in MODELS:
+        mean_acc, std_acc = compute_model(X, y, model_name)
+        print(f"{task} | {model_name} | {mean_acc:.4f} ± {std_acc:.4f}")
+        results.append([TARGET_FS, task, model_name, mean_acc, std_acc])
 
-    results = pd.DataFrame(results, columns=["f_s", "Time", "Model", "Mean Accuracy", "Std Accuracy"])
-    results.to_csv(f"{folder}/preproc-fs-{task_type}.csv", index=False)
+df_results = pd.DataFrame(results, columns=['f_s', 'Task', 'Model', 'Mean Accuracy', 'Std Accuracy'])
+df_results.to_csv(os.path.join(RESULTS_FOLDER, "preproc-fs-DREAMER.csv"), index=False)

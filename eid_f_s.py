@@ -319,7 +319,7 @@ def find_optimal_fs_resample(
 
 def find_optimal_fs_for_all_resample(
     data_root: str,
-    output_file: str = 'bed_optimal_fs_results.csv',
+    output_file: str = 'eids_optimal_fs_results.csv',
     models: List[str] = ['LSTM', 'Hybrid'],
     fs_min: int = 100,
     fs_max: int = 1000,

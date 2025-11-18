@@ -1,18 +1,3 @@
-"""
-resample_based_fs_search.py
-
-Unified, resampling-based pipeline for:
- - comparing recorded_fs (if available), preprocessed_fs (from timestamps),
-   and computational fs (searched) via model performance
- - resampling EEG to target fs (so comparisons are physically meaningful)
- - windowing in seconds (not samples)
- - deterministic augmentation and reproducible training
-
-Dependencies:
- - numpy, pandas, scipy, scikit-learn, tensorflow, filters.py (apply_notch_filter, bandpass_filter)
- - hybrid.py (build_cnn_lstm_model) if you want Hybrid model
-"""
-
 import os
 import random
 from math import gcd
