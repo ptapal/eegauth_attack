@@ -64,7 +64,7 @@ def resample_eeg(eeg: np.ndarray, orig_fs: float, target_fs: float) -> np.ndarra
 def load_data_resampled(
     data_root: str,
     subjects: int = 8,
-    tasks: List[str] = ["SSVEPC", "COGNITIVE", "REST", "EYES"],
+    tasks: List[str] = ["REST", "EYES"],
     target_fs: float = 128.0,
     window_sec: float = 3.0,
     overlap: float = 0.75,
@@ -197,7 +197,7 @@ def evaluate_fs(
     tasks: Optional[List[str]] = None  
 ) -> Tuple[str, float, float, float]:
     if tasks is None:
-        tasks = ["SSVEPC", "COGNITIVE", "REST", "EYES"]
+        tasks = ["REST", "EYES"]
     print(f"[evaluate_fs] Loading data resampled to {target_fs} Hz for model {model_type} ...")
     rng = np.random.RandomState(SEED)
     X, y, meta = load_data_resampled(
@@ -317,9 +317,9 @@ def find_optimal_fs_resample(
 
 def find_optimal_fs_for_all_resample(
     data_root: str,
-    tasks: List[str] = ["SSVEPC", "COGNITIVE", "REST", "EYES"],
+    tasks: List[str] = ["REST", "EYES"],
     output_file: str = "optimal_fs_per_task.csv",
-    models: List[str] = ['LSTM', 'Hybrid'],
+    models: List[str] = ['CNN', 'LSTM', 'Hybrid'],
     fs_min: int = 100,
     fs_max: int = 1000,
     tolerance: int = 50,
@@ -377,4 +377,4 @@ def compute_model_resampled(
 
 if __name__ == "__main__":
     DATA_ROOT = "data/BED"   
-    find_optimal_fs_for_all_resample(DATA_ROOT, models=['CNN', 'LSTM', 'Hybrid'], fs_min=100, fs_max=1000, tolerance=100)
+    find_optimal_fs_for_all_resample(DATA_ROOT, models=['CNN'], fs_min=100, fs_max=1000, tolerance=100)
