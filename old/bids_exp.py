@@ -1,3 +1,8 @@
+"""
+Cross-session final evaluation for BIDS, mirroring exp.py (the BED
+cross-session script): trains on sessions 1+2 and tests on session 3,
+at each task's binary-search optimal fs from bids_f_s.py.
+"""
 import os
 import random
 import numpy as np
@@ -15,10 +20,8 @@ from tensorflow.keras.callbacks import ReduceLROnPlateau, EarlyStopping
 from filters import apply_notch_filter, bandpass_filter
 from hybrid import build_cnn_lstm_model
 from scipy.signal import resample_poly
+from bids_utils import load_task, TASKS
 
-# ----------------------------
-# Settings
-# ----------------------------
 SEED = 42
 os.environ['PYTHONHASHSEED'] = str(SEED)
 random.seed(SEED)
@@ -27,32 +30,28 @@ tf.random.set_seed(SEED)
 os.environ['TF_DETERMINISTIC_OPS'] = '1'
 tf.config.experimental.enable_op_determinism()
 
-DATA_ROOT = "data/BED"
-RESULTS_FOLDER = "results/preproc-BED-crosssession"
+RESULTS_FOLDER = "results/preproc-BIDS-crosssession"
 os.makedirs(RESULTS_FOLDER, exist_ok=True)
 
-TASKS = ["SSVEPC","COGNITIVE", "REST", "EYES"]
-MODELS = ['LSTM', 'CNN-LSTM', 'CNN']
+SUBJECTS = 60
 WINDOW_SEC = 5.0
 OVERLAP = 0.5
 N_RUNS = 5
 BATCH_SIZE = 32
 EPOCHS = 40
 
-# ----------------------------
-# Load optimal fs
-# ----------------------------
-opt_path = "results/optimal_fs_per_task.csv"
+TRAIN_SESSIONS = [1, 2]
+TEST_SESSIONS = [3]
+
+opt_path = "results/optimal_fs_per_task_BIDS.csv"
 df_opt = pd.read_csv(opt_path)
 df_opt = df_opt[df_opt["Task"].isin(TASKS)]
 
-csv_path = os.path.join(RESULTS_FOLDER, "cross_session_bed_comparison.csv")
+csv_path = os.path.join(RESULTS_FOLDER, "cross_session_bids_comparison.csv")
 if not os.path.exists(csv_path):
     pd.DataFrame(columns=['f_s', 'Task', 'Model', 'Accuracy']).to_csv(csv_path, index=False)
 
-# ----------------------------
-# EEG Utilities
-# ----------------------------
+
 def resample_eeg(eeg: np.ndarray, orig_fs: float, target_fs: float) -> np.ndarray:
     if orig_fs == target_fs:
         return eeg
@@ -62,6 +61,7 @@ def resample_eeg(eeg: np.ndarray, orig_fs: float, target_fs: float) -> np.ndarra
     eeg_rs = resample_poly(eeg, up, down, axis=0)
     return np.nan_to_num(eeg_rs, nan=0.0, posinf=0.0, neginf=0.0)
 
+
 def estimate_fs_from_timestamps(time_array: np.ndarray) -> float:
     diffs = np.diff(time_array.astype(float))
     diffs = diffs[~np.isnan(diffs)]
@@ -69,41 +69,24 @@ def estimate_fs_from_timestamps(time_array: np.ndarray) -> float:
         raise ValueError("Time array too short to estimate fs.")
     return 1.0 / np.mean(diffs)
 
-# ----------------------------
-# Load cross-session data
-# ----------------------------
-def load_cross_session_data(task_type: str, target_fs: float, subjects: int = 8,
-                            window_sec: float = WINDOW_SEC, overlap: float = OVERLAP,
-                            augment_prob: float = 0.5, augment_std: float = 0.02):
+
+def load_cross_session_data(task_type: str, target_fs: float, subjects: int = SUBJECTS,
+                             window_sec: float = WINDOW_SEC, overlap: float = OVERLAP,
+                             augment_prob: float = 0.5, augment_std: float = 0.02):
     rng = np.random.RandomState(SEED)
     X_train, y_train, X_test, y_test = [], [], [], []
 
-    train_sessions = [0, 1]
-    test_sessions = [2]
-
-    for subj in range(1, subjects+1):
-        subj_path = os.path.join(DATA_ROOT, f"S{subj}")
-        if not os.path.exists(subj_path):
-            continue
-        sessions = sorted([s for s in os.listdir(subj_path) if os.path.isdir(os.path.join(subj_path, s))])
-        if len(sessions) < 3:
-            continue
-
-        for sess_idx, session in enumerate(sessions):
-            session_path = os.path.join(subj_path, session, "tasks")
-            task_file = os.path.join(session_path, f"{task_type}.csv")
-            if not os.path.exists(task_file):
+    for subj in range(1, subjects + 1):
+        for session in [1, 2, 3]:
+            eeg, orig_fs = load_task(subj, session, task_type)
+            if eeg is None:
                 continue
-            df = pd.read_csv(task_file)
-            if "timestamp" not in df.columns:
-                continue
-            timestamps = df["timestamp"].values.astype(float)
+
+            timestamps = np.arange(eeg.shape[0]) / orig_fs
             orig_fs = estimate_fs_from_timestamps(timestamps)
-            eeg = df.drop(columns=["timestamp"], errors="ignore").values
             eeg = eeg - np.mean(eeg, axis=0, keepdims=True)
             eeg = resample_eeg(eeg, orig_fs, target_fs)
 
-            # Filtering
             filtered = np.zeros_like(eeg)
             for ch in range(eeg.shape[1]):
                 ch_data = apply_notch_filter(eeg[:, ch], notch_freq=50, fs=target_fs)
@@ -117,14 +100,14 @@ def load_cross_session_data(task_type: str, target_fs: float, subjects: int = 8,
 
             for start in range(0, filtered.shape[0] - window_samples + 1, step):
                 win = filtered[start:start + window_samples, :]
-                if sess_idx in train_sessions:
+                if session in TRAIN_SESSIONS:
                     X_train.append(win)
                     y_train.append(subj)
                     if rng.rand() < augment_prob:
                         noise = rng.normal(0, augment_std, size=win.shape)
                         X_train.append(win + noise)
                         y_train.append(subj)
-                elif sess_idx in test_sessions:
+                elif session in TEST_SESSIONS:
                     X_test.append(win)
                     y_test.append(subj)
 
@@ -134,9 +117,7 @@ def load_cross_session_data(task_type: str, target_fs: float, subjects: int = 8,
     y_test = np.array(y_test, dtype=int)
     return X_train, y_train, X_test, y_test
 
-# ----------------------------
-# Models
-# ----------------------------
+
 def build_lstm(input_shape, num_classes):
     return Sequential([
         Bidirectional(LSTM(128, return_sequences=True), input_shape=input_shape),
@@ -147,6 +128,7 @@ def build_lstm(input_shape, num_classes):
         Dense(32, activation='relu'),
         Dense(num_classes, activation='softmax')
     ])
+
 
 def build_cnn(input_shape, num_classes):
     return Sequential([
@@ -167,9 +149,7 @@ def build_cnn(input_shape, num_classes):
         Dense(num_classes, activation='softmax')
     ])
 
-# ----------------------------
-# Train / Evaluate
-# ----------------------------
+
 def train_eval(X_train, y_train, X_test, y_test, model_name, n_runs=N_RUNS):
     accs = []
     for run in range(n_runs):
@@ -203,18 +183,17 @@ def train_eval(X_train, y_train, X_test, y_test, model_name, n_runs=N_RUNS):
         accs.append(np.mean(y_pred == y_test))
     return np.mean(accs), np.std(accs)
 
-# ----------------------------
-# Main Loop over optimized fs
-# ----------------------------
-for _, row in df_opt.iterrows():
-    task = row["Task"]
-    model_name = row["Model"]
-    optimal_fs = float(row["Optimal_fs"])
-    print(f"\n=== Running {task} | {model_name} | fs={optimal_fs} ===")
-    
-    X_train, y_train, X_test, y_test = load_cross_session_data(task, target_fs=optimal_fs)
-    mean_acc, std_acc = train_eval(X_train, y_train, X_test, y_test, model_name)
-    
-    print(f"{task} | {model_name} | {mean_acc:.4f} ± {std_acc:.4f}")
-    pd.DataFrame([[optimal_fs, task, model_name, mean_acc]], columns=['f_s', 'Task', 'Model', 'Accuracy']) \
-        .to_csv(csv_path, mode='a', header=False, index=False)
+
+if __name__ == "__main__":
+    for _, row in df_opt.iterrows():
+        task = row["Task"]
+        model_name = row["Model"]
+        optimal_fs = float(row["Optimal_fs"])
+        print(f"\n=== Running {task} | {model_name} | fs={optimal_fs} ===")
+
+        X_train, y_train, X_test, y_test = load_cross_session_data(task, target_fs=optimal_fs)
+        mean_acc, std_acc = train_eval(X_train, y_train, X_test, y_test, model_name)
+
+        print(f"{task} | {model_name} | {mean_acc:.4f} ± {std_acc:.4f}")
+        pd.DataFrame([[optimal_fs, task, model_name, mean_acc]], columns=['f_s', 'Task', 'Model', 'Accuracy']) \
+            .to_csv(csv_path, mode='a', header=False, index=False)
