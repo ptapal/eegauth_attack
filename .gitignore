@@ -13,3 +13,7 @@ logs/
 results/
 BIDS/
 Cho/
+data/
+old/
+__pycache__/
+.DS_Store
